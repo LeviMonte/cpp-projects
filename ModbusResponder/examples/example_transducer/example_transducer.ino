@@ -1,17 +1,7 @@
-/*
-  Pressure reader using ModbusResponder.
-  This is the setup I used for my Jefferson Lab (SRGS) cryogenics project.
-
-  Reads 4-20 mA signals from two 24 V pressure transducers. Each loop runs
-  through a 250 ohm shunt, the ADC reads the voltage across it, and the
-  current (in hundredths of a mA) gets served to the PLC over Modbus TCP.
-*/
 #include <SPI.h>
 #include <Ethernet.h>
 #include "constants.h"
 
-// MODBUS_MAX_REGS has to be set before the #include. Setting it from
-// NUM_HOLDING_REGS means there's only one number to change if you add channels.
 #define MODBUS_MAX_REGS NUM_HOLDING_REGS
 #include <ModbusResponder.h>
 
@@ -19,7 +9,7 @@
 #define USE_STATIC_IP 1
 
 #if USE_STATIC_IP
-IPAddress staticIP(192, 168, 0, 177); // change to match your PLC's subnet
+IPAddress staticIP(192, 168, 0, 177);
 #endif
 
 EthernetServer ethServer(MODBUS_PORT);
@@ -27,9 +17,6 @@ EthernetServer ethServer(MODBUS_PORT);
 uint16_t holdingRegs[NUM_HOLDING_REGS] = { 0 };
 ModbusResponder responder(holdingRegs, NUM_HOLDING_REGS, HOLDING_REG_ADDR);
 
-// Channels: set NUM_CHANNELS and list one analog pin per channel.
-// Everything below loops over NUM_CHANNELS, so this is the only place to
-// change (plus NUM_HOLDING_REGS in constants.h).
 const uint8_t NUM_CHANNELS = 2;
 const uint8_t ANALOG_PINS[NUM_CHANNELS] = { PRESSURE_PIN, DP_PIN };
 
@@ -64,7 +51,6 @@ void setup() {
 #endif
 }
 
-// Moving average: updates the running sum for one channel and returns the average
 uint16_t readFilteredRaw(uint8_t ch) {
   uint16_t raw = analogRead(ANALOG_PINS[ch]);
   sampleSum[ch] -= samples[ch][sampleIndex[ch]];
@@ -78,8 +64,6 @@ uint16_t readFilteredRaw(uint8_t ch) {
 void updateHoldingRegisters() {
   for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++) {
     uint16_t avgRaw = readFilteredRaw(ch);
-    // Assumes every channel uses the same shunt and reference voltage.
-    // If yours don't, make these per-channel arrays like ANALOG_PINS.
     uint32_t centiMA = ((uint32_t)avgRaw * VREF_MV * 100UL) / ((uint32_t)ADC_MAX * SHUNT_OHMS);
     holdingRegs[ch] = constrain((uint16_t)centiMA, CURRENT_MIN_MA * 100, CURRENT_MAX_MA * 100);
 #if DEBUG_SERIAL
