@@ -1,46 +1,26 @@
-/*
-  real_transducer: my original version, before I turned it into a library.
-
-  This doesn't use ModbusResponder. It does the Modbus TCP framing and the
-  Read Holding Registers reply by hand in serveModbusRequest(). I kept it
-  so you can see what serve() is doing under the hood. For normal use,
-  look at example_transducer instead.
-
-  It reads two 4-20 mA transducers (channel 0 = static pressure,
-  channel 1 = differential pressure) through 250 ohm shunts and serves
-  the current in hundredths of a mA. Integer math only, since the chip
-  has no floating point hardware.
-
-  Writing the Modbus part myself instead of using ArduinoModbus saved
-  about 700 bytes of RAM (out of 2048), about 300 bytes of heap, and
-  about 11 KB of flash.
-*/
-
 #include <SPI.h>
 #include <Ethernet.h>
 #include "constants.h"
 
-#define DEBUG_SERIAL 0   // set to 1 to print readings (also pulls in Serial, ~150 B RAM)
-#define USE_STATIC_IP 1  // set to 0 for DHCP (DHCP uses ~150 B more RAM & ~3 KB flash)
+#define DEBUG_SERIAL 0
+#define USE_STATIC_IP 1
 
 #if USE_STATIC_IP
-IPAddress staticIP(192, 168, 0, 177); // match the PLC subnet
+IPAddress staticIP(192, 168, 0, 177);
 #endif
 
 EthernetServer ethServer(MODBUS_PORT);
 
-// Holding registers served to the PLC (see the register map in constants.h).
 uint16_t holdingRegs[NUM_HOLDING_REGS] = { 0 };
 
 const uint8_t NUM_CHANNELS = 2;
 const uint8_t ANALOG_PINS[NUM_CHANNELS] = { PRESSURE_PIN, DP_PIN };
 
-// Moving-average filter to smooth ADC noise, one ring buffer per channel.
 const uint8_t NUM_SAMPLES = 8;
 uint16_t samples[NUM_CHANNELS][NUM_SAMPLES];
-uint16_t sampleSum[NUM_CHANNELS];   // running totals, so we never re-sum the arrays
+uint16_t sampleSum[NUM_CHANNELS];
 uint8_t  sampleIndex[NUM_CHANNELS];
-uint8_t  sampleCount[NUM_CHANNELS]; // grows to NUM_SAMPLES during warm-up, then sticks
+uint8_t  sampleCount[NUM_CHANNELS];
 
 void setup() {
 #if DEBUG_SERIAL
@@ -53,7 +33,7 @@ void setup() {
     sampleCount[ch] = 0;
   }
 
-  Ethernet.init(10); // CS pin for most W5x00 shields
+  Ethernet.init(10);
 #if USE_STATIC_IP
   Ethernet.begin(mac, staticIP);
 #else
@@ -67,21 +47,19 @@ void setup() {
 #endif
 }
 
-// Updates the running sum for one channel and returns the filtered raw reading.
 uint16_t readFilteredRaw(uint8_t ch) {
   uint16_t raw = analogRead(ANALOG_PINS[ch]);
-  sampleSum[ch] -= samples[ch][sampleIndex[ch]]; // drop the sample being overwritten
+  sampleSum[ch] -= samples[ch][sampleIndex[ch]];
   samples[ch][sampleIndex[ch]] = raw;
   sampleSum[ch] += raw;
   if (++sampleIndex[ch] >= NUM_SAMPLES) sampleIndex[ch] = 0;
   if (sampleCount[ch] < NUM_SAMPLES) sampleCount[ch]++;
-  return sampleSum[ch] / sampleCount[ch]; // count >= 1 after the first call
+  return sampleSum[ch] / sampleCount[ch];
 }
 
 void updateHoldingRegisters() {
   for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++) {
     uint16_t avgRaw = readFilteredRaw(ch);
-    // current(mA) * 100 = avgRaw * VREF_MV * 100 / (ADC_MAX * SHUNT_OHMS)
     uint32_t centiMA = ((uint32_t)avgRaw * VREF_MV * 100UL) / ((uint32_t)ADC_MAX * SHUNT_OHMS);
     holdingRegs[ch] = constrain((uint16_t)centiMA, CURRENT_MIN_MA * 100, CURRENT_MAX_MA * 100);
 #if DEBUG_SERIAL
@@ -100,33 +78,25 @@ void updateHoldingRegisters() {
   }
 }
 
-/*
-  Minimal Modbus TCP responder, handled inline.
-  This is the exact logic the ModbusResponder library packages into
-  serve(). Reads one request, replies to FC03, returns false to drop
-  the connection on any framing error.
-*/
 bool serveModbusRequest(EthernetClient& client) {
   uint8_t buf[9 + 2 * NUM_HOLDING_REGS];
 
-  // --- Read the 7-byte MBAP header ---
   if (client.readBytes(buf, 7) != 7) return false;
 
   uint16_t protoId = ((uint16_t)buf[2] << 8) | buf[3];
   uint16_t length  = ((uint16_t)buf[4] << 8) | buf[5];
   if (protoId != 0 || length < 2 || length > 255) return false;
 
-  // --- Read the PDU (length already counts the 1-byte unit ID we read) ---
   uint8_t pduLen = length - 1;
-  const uint8_t maxPduCapacity = sizeof(buf) - 7; // tie the cap to the real buffer size
+  const uint8_t maxPduCapacity = sizeof(buf) - 7;
   uint8_t toRead = pduLen > maxPduCapacity ? maxPduCapacity : pduLen;
   if (client.readBytes(buf + 7, toRead) != toRead) return false;
   for (uint8_t i = toRead; i < pduLen; i++) {
-    if (client.read() < 0) return false; // drain any excess so the stream stays in sync
+    if (client.read() < 0) return false;
   }
 
   uint8_t fc = buf[7];
-  uint8_t pduLenResp; // function code + payload, NOT including the unit ID
+  uint8_t pduLenResp;
 
   if (fc == 0x03 && pduLen == 5) {
     uint16_t addr = ((uint16_t)buf[8] << 8) | buf[9];
@@ -135,7 +105,7 @@ bool serveModbusRequest(EthernetClient& client) {
     if (qty == 0 || addr < HOLDING_REG_ADDR ||
         (uint32_t)addr + qty > (uint32_t)HOLDING_REG_ADDR + NUM_HOLDING_REGS) {
       buf[7] = fc | 0x80;
-      buf[8] = 0x02; // exception: illegal data address
+      buf[8] = 0x02;
       pduLenResp = 2;
     } else {
       buf[8] = qty * 2;
@@ -149,15 +119,14 @@ bool serveModbusRequest(EthernetClient& client) {
     }
   } else {
     buf[7] = fc | 0x80;
-    buf[8] = 0x01; // exception: illegal function
+    buf[8] = 0x01;
     pduLenResp = 2;
   }
 
-  // --- Patch the MBAP length and send the reply ---
-  uint16_t mbapLength = pduLenResp + 1; // +1 for the unit ID byte
+  uint16_t mbapLength = pduLenResp + 1;
   buf[4] = mbapLength >> 8;
   buf[5] = mbapLength & 0xFF;
-  client.write(buf, 7 + pduLenResp); // full MBAP header (7) + PDU
+  client.write(buf, 7 + pduLenResp);
   return true;
 }
 
@@ -170,7 +139,7 @@ void loop() {
     Serial.println(F("PLC connected"));
 #endif
     while (client.connected()) {
-      updateHoldingRegisters(); // keep registers fresh while the PLC polls
+      updateHoldingRegisters();
       if (client.available()) {
         if (!serveModbusRequest(client)) {
           client.stop();
